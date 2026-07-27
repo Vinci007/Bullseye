@@ -1,0 +1,267 @@
+"""
+WhatsApp Alert Service
+Sends formatted trading calls to WhatsApp via Twilio API.
+Formats messages exactly like a professional analyst would send.
+
+Setup:
+1. Create free Twilio account at twilio.com
+2. Activate WhatsApp Sandbox (takes 2 minutes)
+3. Add TWILIO_* credentials to .env
+"""
+
+import os
+import httpx
+from dataclasses import dataclass
+from typing import Optional
+from services.call_generator import Call
+
+
+class WhatsAppService:
+
+    def __init__(self):
+        self.account_sid  = os.getenv('TWILIO_ACCOUNT_SID')
+        self.auth_token   = os.getenv('TWILIO_AUTH_TOKEN')
+        self.from_number  = os.getenv('TWILIO_WHATSAPP_FROM', 'whatsapp:+14155238886')
+        self.to_number    = os.getenv('WHATSAPP_TO_NUMBER')   # your number: whatsapp:+919876543210
+        self.base_url     = f'https://api.twilio.com/2010-04-01/Accounts/{self.account_sid}/Messages.json'
+
+    def _configured(self) -> bool:
+        return all([self.account_sid, self.auth_token, self.to_number])
+
+    # ── Send a call alert ─────────────────────────────────────────────────────
+
+    async def send_call(self, call: Call) -> bool:
+        """Format and send a trading call to WhatsApp."""
+        msg = self._format_call(call)
+        return await self._send(msg)
+
+    async def send_scan_summary(self, calls: list[Call], scanned: int) -> bool:
+        """Send a summary of the scan result every 15 minutes."""
+        msg = self._format_summary(calls, scanned)
+        return await self._send(msg)
+
+    async def send_call_update(self, call: Call, event: str, current_price: float) -> bool:
+        """Send target hit / SL hit / expiry alerts."""
+        msg = self._format_update(call, event, current_price)
+        return await self._send(msg)
+
+    async def send_morning_briefing(self, briefing: dict) -> bool:
+        """Send pre-market morning briefing."""
+        msg = self._format_morning(briefing)
+        return await self._send(msg)
+
+    # ── Message Formatters ────────────────────────────────────────────────────
+
+    def _format_call(self, call: Call) -> str:
+        # Direction emoji
+        if call.direction in ('BUY', 'BUY_CALL'):
+            dir_emoji = '🟢'
+            dir_text  = 'BUY'
+        else:
+            dir_emoji = '🔴'
+            dir_text  = 'SELL'
+
+        # Header
+        if call.call_type == 'FO_OPTION':
+            header = f"{dir_emoji} *F&O CALL — {call.symbol} {call.option_strike:.0f} {call.option_type}*"
+            price_line = f"📊 Spot:  ₹{call.current_price:,.2f}\n💰 Option LTP: ₹{call.option_ltp:.2f}"
+            entry_line = f"📥 Entry: ₹{call.entry_low:.2f} – ₹{call.entry_high:.2f}"
+            t1_line    = f"🎯 Target 1: ₹{call.target1:.2f} (+{((call.target1/call.option_ltp)-1)*100:.0f}%)"
+            t2_line    = f"🎯 Target 2: ₹{call.target2:.2f} (+{((call.target2/call.option_ltp)-1)*100:.0f}%)" if call.target2 else ''
+            sl_line    = f"🛡️ Stop Loss: ₹{call.stop_loss:.2f} (-{((1-(call.stop_loss/call.option_ltp))*100):.0f}%)"
+        else:
+            t1_pct = ((call.target1 / call.current_price) - 1) * 100
+            t2_pct = ((call.target2 / call.current_price) - 1) * 100 if call.target2 else 0
+            sl_pct = abs(((call.stop_loss / call.current_price) - 1) * 100)
+            header     = f"{dir_emoji} *{dir_text} CALL — {call.symbol}*"
+            price_line = f"📊 CMP: ₹{call.current_price:,.2f}"
+            entry_line = f"📥 Entry: ₹{call.entry_low:,.2f} – ₹{call.entry_high:,.2f}"
+            t1_line    = f"🎯 Target 1: ₹{call.target1:,.2f} (+{t1_pct:.1f}%)"
+            t2_line    = f"🎯 Target 2: ₹{call.target2:,.2f} (+{t2_pct:.1f}%)" if call.target2 else ''
+            sl_line    = f"🛡️ Stop Loss: ₹{call.stop_loss:,.2f} (-{sl_pct:.1f}%)"
+
+        # Horizon mapping
+        horizon_map = {
+            'INTRADAY':   '⏱️ Intraday (today)',
+            'SWING':      '📅 Swing trade (2–5 days)',
+            'POSITIONAL': '📆 Positional (2–4 weeks)',
+        }
+        horizon_str = horizon_map.get(call.horizon, call.horizon)
+
+        # Reasons
+        reasons_str = '\n'.join(f'  • {r[:90]}' for r in call.key_reasons[:4])
+
+        # Risks
+        risks_str = '\n'.join(f'  ⚠️ {r[:80]}' for r in call.risk_factors[:2])
+
+        # Confidence bar
+        conf_bar = self._conf_bar(call.confidence)
+
+        lines = [
+            header,
+            '━━━━━━━━━━━━━━━━━━━━━━━━━',
+            price_line,
+            entry_line,
+            t1_line,
+        ]
+        if t2_line:
+            lines.append(t2_line)
+        lines += [
+            sl_line,
+            f'⚖️ Risk/Reward: 1 : {call.risk_reward}',
+            f'⏳ Horizon: {horizon_str}',
+            '',
+            f'💪 Confidence: {conf_bar} {call.confidence:.0f}%',
+            '',
+            '*Why this call:*',
+            reasons_str,
+            '',
+            '*Risks:*',
+            risks_str,
+            '',
+            f'🔖 #{call.symbol} #{call.direction} #AICall #BullsEye',
+            f'_Generated by BullsEye AI_',
+        ]
+
+        return '\n'.join(l for l in lines if l is not None)
+
+    def _format_summary(self, calls: list[Call], scanned: int) -> str:
+        time_str = __import__('datetime').datetime.now(
+            __import__('datetime').timezone.utc
+        ).strftime('%I:%M %p IST')
+
+        if not calls:
+            return (
+                f"🤖 *AI Scan Complete — {time_str}*\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📊 Scanned: {scanned} stocks\n"
+                f"⚠️ No high-confidence calls found (75%+ threshold)\n"
+                f"_Market may be in indecision. Wait for clarity._"
+            )
+
+        buy_calls  = [c for c in calls if c.direction in ('BUY', 'BUY_CALL')]
+        sell_calls = [c for c in calls if c.direction in ('SELL', 'BUY_PUT')]
+
+        lines = [
+            f"🤖 *AI Scan — {time_str}*",
+            f"━━━━━━━━━━━━━━━━━━━━",
+            f"📊 Scanned {scanned} stocks → *{len(calls)} calls generated*",
+            '',
+        ]
+
+        if buy_calls:
+            lines.append(f"🟢 *BUY calls ({len(buy_calls)}):*")
+            for c in buy_calls[:5]:
+                t1_pct = ((c.target1 / c.current_price) - 1) * 100 if c.call_type == 'EQUITY' \
+                          else ((c.target1 / (c.option_ltp or 1)) - 1) * 100
+                lines.append(
+                    f"  • *{c.symbol}* — ₹{c.current_price:,.2f} "
+                    f"→ T1 +{t1_pct:.1f}% | Conf: {c.confidence:.0f}%"
+                )
+
+        if sell_calls:
+            lines.append(f"\n🔴 *SELL/PUT calls ({len(sell_calls)}):*")
+            for c in sell_calls[:5]:
+                t1_pct = abs(((c.target1 / c.current_price) - 1) * 100)
+                lines.append(
+                    f"  • *{c.symbol}* — ₹{c.current_price:,.2f} "
+                    f"→ T1 -{t1_pct:.1f}% | Conf: {c.confidence:.0f}%"
+                )
+
+        lines.append('\n_Detailed call sent separately for each._')
+        return '\n'.join(lines)
+
+    def _format_update(self, call: Call, event: str, current_price: float) -> str:
+        emoji_map = {
+            'TARGET1_HIT': '🎯 *TARGET 1 HIT!*',
+            'TARGET2_HIT': '🏆 *TARGET 2 HIT! FULL PROFIT!*',
+            'SL_HIT':      '🛑 *STOP LOSS HIT*',
+            'EXPIRED':     '⏰ *CALL EXPIRED*',
+        }
+        header = emoji_map.get(event, f'📢 *{event}*')
+        pnl_pct = ((current_price / call.current_price) - 1) * 100
+        if call.direction in ('SELL', 'BUY_PUT'):
+            pnl_pct = -pnl_pct
+
+        return (
+            f"{header}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 {call.symbol} | {call.direction}\n"
+            f"📥 Entry: ₹{call.current_price:,.2f}\n"
+            f"💹 Current: ₹{current_price:,.2f}\n"
+            f"{'💰' if pnl_pct > 0 else '📉'} P&L: {'+' if pnl_pct > 0 else ''}{pnl_pct:.1f}%\n"
+            f"_Call ID: {call.call_id}_"
+        )
+
+    def _format_morning(self, briefing: dict) -> str:
+        nifty  = briefing.get('nifty', {})
+        bnifty = briefing.get('banknifty', {})
+        fii    = briefing.get('fii_action', 'Data unavailable')
+        top_gainers = briefing.get('top_gainers', [])
+        top_losers  = briefing.get('top_losers', [])
+        sgx    = briefing.get('sgx_nifty', '')
+
+        lines = [
+            '🌅 *Good Morning! Pre-Market Briefing*',
+            f"_BullsEye AI Engine — {__import__('datetime').datetime.now().strftime('%d %b %Y')}_",
+            '━━━━━━━━━━━━━━━━━━━━',
+        ]
+
+        if sgx:
+            lines.append(f'🌐 SGX Nifty: {sgx}')
+
+        lines += [
+            f"📊 Nifty 50: {nifty.get('value', 'N/A')} ({nifty.get('change', '')})",
+            f"🏦 BankNifty: {bnifty.get('value', 'N/A')} ({bnifty.get('change', '')})",
+            f"🏛️ FII/DII: {fii}",
+            '',
+            '🔍 *Stocks to watch today:*',
+        ]
+
+        for s in top_gainers[:3]:
+            lines.append(f"  🟢 {s}")
+        for s in top_losers[:3]:
+            lines.append(f"  🔴 {s}")
+
+        lines += [
+            '',
+            '⏰ Market opens in 15 minutes.',
+            '_AI scan starts at 9:15 AM IST_',
+        ]
+
+        return '\n'.join(lines)
+
+    # ── Send via Twilio ───────────────────────────────────────────────────────
+
+    async def _send(self, body: str) -> bool:
+        if not self._configured():
+            print(f'[WhatsApp] Not configured — message:\n{body[:100]}...')
+            return False
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    self.base_url,
+                    auth=(self.account_sid, self.auth_token),
+                    data={
+                        'From': self.from_number,
+                        'To':   self.to_number,
+                        'Body': body,
+                    }
+                )
+                if resp.status_code == 201:
+                    print(f'[WhatsApp] ✅ Message sent')
+                    return True
+                else:
+                    print(f'[WhatsApp] ❌ Failed {resp.status_code}: {resp.text[:200]}')
+                    return False
+        except Exception as e:
+            print(f'[WhatsApp] Error: {e}')
+            return False
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+
+    def _conf_bar(self, score: float) -> str:
+        filled = int(score / 10)
+        empty  = 10 - filled
+        return '█' * filled + '░' * empty

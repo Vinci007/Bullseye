@@ -1,0 +1,29 @@
+fastapi==0.110.0
+uvicorn[standard]==0.27.1
+pydantic==2.6.1
+
+# Data
+pandas==2.2.1
+numpy==1.26.4
+
+# Technical Indicators
+pandas-ta==0.3.14b
+ta==0.11.0
+
+# ML / Forecasting
+scikit-learn==1.4.1.post1
+torch==2.2.1
+prophet==1.1.5
+
+# NLP / Sentiment
+transformers==4.38.2
+torch-directml; sys_platform == 'win32'
+sentencepiece==0.2.0
+requests==2.31.0
+feedparser==6.0.11
+
+# Utils
+python-dotenv==1.0.1
+httpx==0.27.0
+cachetools==5.3.3
+apscheduler==3.10.4
