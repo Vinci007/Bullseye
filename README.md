@@ -1,0 +1,2 @@
+# Bullseye
+AI Trading App
